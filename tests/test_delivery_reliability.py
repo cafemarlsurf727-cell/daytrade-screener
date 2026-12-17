@@ -11,6 +11,14 @@ import pandas as pd
 import daytrade_screener as ds
 
 
+def setUpModule():
+    # Keep pre-existing regression tests independent of the public market website.
+    mock = patch.object(ds, "fetch_public_market_breadth", return_value=100.0)
+    mock.start()
+    unittest.addModuleCleanup(mock.stop)
+
+
+
 AS_OF = date(2026, 11, 16)
 TARGET = date(2026, 11, 17)
 
