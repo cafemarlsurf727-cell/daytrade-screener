@@ -13,6 +13,14 @@ import daytrade_screener as ds
 from research_journal import ResearchSignalJournal
 
 
+def setUpModule():
+    # Keep pre-existing regression tests independent of the public market website.
+    mock = patch.object(ds, "fetch_public_market_breadth", return_value=100.0)
+    mock.start()
+    unittest.addModuleCleanup(mock.stop)
+
+
+
 AS_OF = date(2026, 11, 16)  # Monday
 NEXT_DAY = date(2026, 11, 17)
 
