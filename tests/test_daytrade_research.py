@@ -11,6 +11,14 @@ import daytrade_screener as ds
 from research_journal import ResearchSignalJournal, render_research_stats_html
 
 
+def setUpModule():
+    # Keep pre-existing regression tests independent of the public market website.
+    mock = patch.object(ds, "fetch_public_market_breadth", return_value=100.0)
+    mock.start()
+    unittest.addModuleCleanup(mock.stop)
+
+
+
 def candidate(ticker, code, side, *, allocated=False, entry=100.0, stop=None):
     return {
         "ticker": ticker,
