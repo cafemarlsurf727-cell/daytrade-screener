@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import io
 import hashlib
+from html import escape
 from html.parser import HTMLParser
 import json
 import random
@@ -1561,7 +1562,7 @@ class ReportGenerator:
         <span class="breadth-value">{ad_display}</span>
       </div>
       <div class="gauge"><div class="gauge-fill"></div></div>
-      <p class="breadth-label">出典: {breadth.get("ad_source", "不明")} / { "表示のみ（候補抽出に影響なし）" if not breadth.get("ad_filter_enabled", True) else "既存フィルター設定" }</p>
+      <p class="breadth-label">出典: {escape(str(breadth.get("ad_source", "不明")))} / { "表示のみ（候補抽出に影響なし）" if not breadth.get("ad_filter_enabled", True) else "既存フィルター設定" }</p>
       <div class="breadth-row" style="margin-top:8px;">
         <span class="breadth-label">対象銘柄平均5日移動平均乖離率</span>
         <span class="breadth-value">{breadth['avg_dev5']:.2f}%</span>
