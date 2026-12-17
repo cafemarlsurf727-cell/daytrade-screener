@@ -13,7 +13,8 @@
 通常実行では tickers_200.csv が存在すれば自動使用します。
 
 任意: --breadth-file market_breadth.csv
-  外部市場騰落レシオCSV(date,advances,declines)を渡したときだけ過熱フィルター稼働。
+  未指定時は東証全体の公開25日騰落レシオを自動取得（表示・記録のみ）。
+  外部CSV(date,advances,declines)を明示指定した場合のみ既存の過熱フィルター稼働。
 任意: --shortable-file shortable.csv
   1列目に証券会社で当日空売り可能と確認した銘柄を指定。
   ファイル未指定時、C戦略は資金割当しません。毎朝の規制・在庫の再確認必須。
@@ -31,6 +32,7 @@ from __future__ import annotations
 import argparse
 import io
 import hashlib
+from html.parser import HTMLParser
 import json
 import random
 import re
@@ -65,8 +67,71 @@ logger = logging.getLogger("daytrade_screener")
 # Windows / GitHub Actions の両方で日本時間を使う。
 JST = timezone(timedelta(hours=9))
 JPX_LIST_PAGE = "https://www.jpx.co.jp/markets/statistics-equities/misc/01.html"
+MARKET_BREADTH_URL = "https://www.kabutore.biz/shisu/neagari.html"
 MODEL_VERSION = "v2-open-slippage"
 EXIT_GUIDE = "15:25までに手仕舞い判断・注文を完了（15:30の大引けに依存しない）"
+
+
+class _BreadthTextParser(HTMLParser):
+    """公開ページの可視テキストだけを抽出する。"""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+        self.hidden = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style"):
+            self.hidden += 1
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style") and self.hidden:
+            self.hidden -= 1
+
+    def handle_data(self, data):
+        if not self.hidden:
+            self.parts.append(data)
+
+
+def parse_public_market_breadth(html, as_of):
+    """東証全体・当日付の公開値のみ受理する。別日付や不明な形式は拒否。"""
+    parser = _BreadthTextParser()
+    parser.feed(html)
+    text = re.sub(r"\s+", "", "".join(parser.parts))
+    date_pattern = r"(\d{4})年(\d{1,2})月(\d{1,2})日(?:[（(][月火水木金土日][）)])?の東証全体は、"
+    ratio_pattern = r"25日騰落レシオ[（(]東証全体の値上がり・値下がり銘柄数ベース[）)]は([0-9]+(?:\.[0-9]+)?)%"
+    dates = list(re.finditer(date_pattern, text))
+    ratios = list(re.finditer(ratio_pattern, text))
+    if len(dates) != 1 or len(ratios) != 1 or dates[0].end() >= ratios[0].start():
+        raise ValueError("東証全体の当日付・25日騰落レシオを一意に確認できません")
+    actual = datetime(*map(int, dates[0].groups())).date()
+    if actual != as_of:
+        raise ValueError(f"公開データ日付不一致: {actual} != {as_of}")
+    value = float(ratios[0].group(1))
+    if not np.isfinite(value) or not 0 <= value <= 10000:
+        raise ValueError("騰落レシオが不正です")
+    return value
+
+
+def fetch_public_market_breadth(as_of):
+    response = requests.get(MARKET_BREADTH_URL, timeout=12,
+                            headers={"User-Agent": "daytrade-screener/2.0"})
+    response.raise_for_status()
+    if not response.encoding or response.encoding.lower() == "iso-8859-1":
+        response.encoding = response.apparent_encoding
+    return parse_public_market_breadth(response.text, as_of)
+
+
+def market_breadth_label(breadth):
+    ratio = breadth.get("ad_ratio")
+    if ratio is None:
+        return "未取得・判定不可"
+    if ratio >= CONFIG.overheated_ad_ratio:
+        state = "買われすぎ"
+    elif ratio < CONFIG.oversold_ad_ratio:
+        state = "売られすぎ"
+    else:
+        state = "通常圏"
+    return f"{ratio:.1f}%（{state}）"
 
 
 def now_jst():
@@ -455,7 +520,7 @@ class TechnicalEngine:
 
     @staticmethod
     def compute_market_breadth(data_dict, breadth_file=None, as_of=None):
-        """対象銘柄の平均乖離率と、独立した外部CSVがある場合のみ市場騰落レシオを返す。"""
+        """平均乖離率と外部市場の25日騰落レシオを返す。自動取得値は表示のみ。"""
         dev5 = []
         for df in data_dict.values():
             if len(df) >= 5:
@@ -466,6 +531,14 @@ class TechnicalEngine:
                    "avg_dev5": float(np.mean(dev5)) if dev5 else 0.0,
                    "ad_source": "未設定（市場フィルターは無効）"}
         if not breadth_file:
+            try:
+                ratio = fetch_public_market_breadth(as_of or previous_session())
+                breadth.update(ad_ratio=ratio, ad_source="東証全体（株式投資ツール・公開値）",
+                               ad_filter_enabled=False)
+            except Exception as exc:
+                logger.warning("当日市場騰落レシオを取得できません: %s", exc)
+                breadth.update(ad_source="公開データ未取得（日付・形式を確認できず）",
+                               ad_filter_enabled=False)
             return breadth
         try:
             external = pd.read_csv(breadth_file)
@@ -618,7 +691,8 @@ class RiskEngine:
         市場全体が極端な買われすぎ状態かどうかを判定する。
         True の場合、逆張り買い系シグナル（A・B・D）を抑制すべき。
         """
-        overheated = (breadth.get("ad_ratio") is not None
+        overheated = (breadth.get("ad_filter_enabled", True)
+                      and breadth.get("ad_ratio") is not None
                       and breadth["ad_ratio"] >= self.config.overheated_ad_ratio)
         if overheated:
             logger.info(
@@ -1039,10 +1113,10 @@ class Notifier:
         lines = [
             f"【翌東証営業日のデイトレ候補】対象: {signal_date}",
             f"判定に使用した確定日足: {as_of_date}",
-            f"外部市場騰落レシオ: {breadth['ad_ratio']:.1f}% / "
-            f"対象銘柄平均5日乖離率 {breadth['avg_dev5']:.2f}%"
-            if breadth.get("ad_ratio") is not None else
-            f"市場騰落レシオ: 未取得（抑制無効） / 対象平均5日乖離率 {breadth['avg_dev5']:.2f}%",
+            f"市場騰落レシオ（25日）: {market_breadth_label(breadth)} / "
+            f"対象銘柄平均5日乖離率 {breadth['avg_dev5']:.2f}%",
+            f"出典: {breadth.get('ad_source', '不明')} / "
+            + ("表示のみ（候補抽出に影響なし）" if not breadth.get("ad_filter_enabled", True) else "既存フィルター設定"),
             f"※参考候補です。{EXIT_GUIDE}。持ち越ししない前提。",
             "",
         ]
@@ -1125,7 +1199,9 @@ class Notifier:
             lines.append(f"資金配分候補{len(signals) - research_count}件 / 参考のみ{research_count}件")
         else:
             lines.append("本日は該当銘柄なし。無理に売買しないこと。")
-        lines.append(f"市場騰落レシオ: {breadth['ad_ratio']:.1f}%" if breadth.get("ad_ratio") is not None else "市場騰落レシオ: 未設定")
+        lines.append(f"市場騰落レシオ（25日）: {market_breadth_label(breadth)}")
+        if not breadth.get("ad_filter_enabled", True):
+            lines.append("東証全体・表示のみ（候補抽出に影響なし）")
         lines.append("※15:25までの手仕舞いを想定。")
         if pages_url:
             lines.append(f"詳細: {pages_url}")
@@ -1285,9 +1361,9 @@ class ReportGenerator:
         ad_ratio = breadth.get("ad_ratio")
         # 騰落レシオを 0-200% のゲージにマッピング（100%を中央基準に）
         gauge_pct = max(0.0, min(100.0, (ad_ratio / 200.0) * 100.0)) if ad_ratio is not None else 0.0
-        overheated = ad_ratio is not None and ad_ratio >= CONFIG.overheated_ad_ratio
+        overheated = breadth.get("ad_filter_enabled", True) and ad_ratio is not None and ad_ratio >= CONFIG.overheated_ad_ratio
 
-        ad_display = f"{ad_ratio:.1f}%" if ad_ratio is not None else "未設定・判定無効"
+        ad_display = market_breadth_label(breadth)
         research_count = sum(1 for item in signals
                              if item.get("allocation_status") == "research_only")
         summary = (f"判定対象 {screened_count}銘柄 / " if screened_count is not None else "") + (
@@ -1481,10 +1557,11 @@ class ReportGenerator:
 
     <section class="breadth-panel">
       <div class="breadth-row">
-        <span class="breadth-label">市場地合い（騰落レシオ）</span>
+        <span class="breadth-label">市場地合い（25日騰落レシオ）</span>
         <span class="breadth-value">{ad_display}</span>
       </div>
       <div class="gauge"><div class="gauge-fill"></div></div>
+      <p class="breadth-label">出典: {breadth.get("ad_source", "不明")} / { "表示のみ（候補抽出に影響なし）" if not breadth.get("ad_filter_enabled", True) else "既存フィルター設定" }</p>
       <div class="breadth-row" style="margin-top:8px;">
         <span class="breadth-label">対象銘柄平均5日移動平均乖離率</span>
         <span class="breadth-value">{breadth['avg_dev5']:.2f}%</span>
@@ -1607,7 +1684,7 @@ class TradingSystem:
                not DataLoader._valid_bar(df.iloc[-1]) for df in data.values()):
             logger.error("RESULT=stopped_missing_confirmed_bars 当日確定日足の鮮度・妥当性を確認できないため通知とログ更新を中止")
             return []
-        # 市場全体の騰落レシオは独立CSVが存在する場合のみ利用する。
+        # 自動取得値は表示・記録のみ。明示CSVの既存フィルター動作は維持。
         breadth = TechnicalEngine.compute_market_breadth(
             data, breadth_file=self.breadth_file, as_of=as_of_date)
         suppress = self.risk_engine.should_suppress_reverse_buy(breadth)
